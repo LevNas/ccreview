@@ -350,12 +350,28 @@ class VerifyFixes(unittest.TestCase):
 
     def test_path_git_does_not_know_is_noted(self):
         # An empty diff for a name that is in neither commit is not "unchanged".
-        for path in ("/elsewhere/doc.md", self.absolute("no/such.md"), "no/such.md"):
+        for path in ("/elsewhere/doc.md", "/elsewhere/a/../doc.md", self.absolute("no/such.md"), "no/such.md"):
             out = self.verify([{"round": 1, "keys": []}], introduced=[self.new(1, 2, path)], pre_existing=[self.pre(1, 2, path)])
             self.assertEqual(out["status"], "ok", path)
             self.assertEqual((out["introducedOnUnchangedLines"], out["preExistingConflicts"]), ([], []), path)
             self.assertEqual([n for n in out["notes"] if path in n], out["notes"])
             self.assertEqual(len(out["notes"]), 1, "one note per path")
+
+    def test_reported_file_not_in_the_commit_is_noted_as_it_came(self):
+        sha = self.fix_commit({"a.py": "x = 3\n"})
+        files = [self.absolute("a.py"), self.absolute("doc.md")]
+        out = self.verify([{"round": 1, "keys": [], "fix": {"committed": True, "sha": sha, "files": files}}])
+        self.assertEqual(out["notes"], [f"round 1: {self.absolute('doc.md')} is reported but not in the commit"])
+
+    def test_changed_submodule_is_known(self):
+        # The superproject has the submodule's entry, not its commit object.
+        for n in "12":
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{n * 40},sub")
+            self.git("commit", "-q", "-m", f"submodule at {n}")
+        self.base, self.start = self.git("rev-parse", "HEAD~1").strip(), self.git("rev-parse", "HEAD").strip()
+        self.git("diff", f"{self.base}..HEAD", "--output=.ccreview/diff-r1.patch")
+        out = self.verify([{"round": 1, "keys": []}], pre_existing=[self.pre(1, 1, "sub")])
+        self.assertEqual(([c["path"] for c in out["preExistingConflicts"]], out["notes"]), (["sub"], []))
 
     def test_deleted_file_is_known(self):
         self.git("rm", "-q", "a.py")

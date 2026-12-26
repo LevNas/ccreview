@@ -90,20 +90,23 @@ def repo_path(path):
     """
     if not isinstance(path, str) or not os.path.isabs(path):
         return path
-    path = os.path.normpath(path)
     # As written first: resolving would turn a tracked symbolic link into its target. Then with the folder
     # resolved, for a worktree reached through a link.
-    resolved = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
-    for root, p in ((toplevel(), path), (os.path.realpath(toplevel()), resolved)):
+    written = os.path.normpath(path)
+    resolved = os.path.join(os.path.realpath(os.path.dirname(written)), os.path.basename(written))
+    for root, p in ((toplevel(), written), (os.path.realpath(toplevel()), resolved)):
         if p.startswith(root + "/"):
             return p[len(root) + 1:]
     return path
 
 
 def known(name, *commits):
-    """Whether name is a file in one of the commits. An empty diff for any other name says nothing."""
-    return any(subprocess.run(["git", "cat-file", "-e", f"{c}:{name}"], capture_output=True).returncode == 0
-               for c in commits)
+    """Whether one of the commits has an entry called name. An empty diff for any other name says nothing.
+
+    rev-parse, not cat-file -e: a submodule's entry is there, its commit object is not.
+    """
+    return any(subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{c}:{name}"],
+                              capture_output=True).returncode == 0 for c in commits)
 
 
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -224,12 +227,12 @@ def verify(base, start, result, diff_dir=".ccreview"):
             continue
         seen.add(sha)
         files = sorted(commit_files(sha))
-        reported = [repo_path(f) for f in fix.get("files") or []]
+        reported = fix.get("files") or []
         for f in files:
-            if not reported_as(f, reported):
+            if not reported_as(f, map(repo_path, reported)):
                 notes.append(f"round {rnd}: {f} is in the commit but not in the reported files")
         for f in reported:
-            if not any(reported_as(a, [f]) for a in files):
+            if not any(reported_as(a, [repo_path(f)]) for a in files):
                 notes.append(f"round {rnd}: {f} is reported but not in the commit")
         keys = next((r.get("keys", []) for r in result["rounds"] if r["round"] == rnd), [])
         expected = range_files | {repo_path(k.split("|")[1]) for k in keys}
