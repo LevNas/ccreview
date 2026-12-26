@@ -297,6 +297,89 @@ class VerifyFixes(unittest.TestCase):
         out = self.verify(rounds)
         self.assertEqual([(c["round"], c["path"]) for c in out["fixedOutsideCommit"]], [(1, "doc.md")])
 
+    # With borrowed declarations (decision 49) the workflow returns absolute paths. git matches nothing for
+    # ":(top)" plus an absolute path and exits 0, so every line looked unchanged.
+
+    def absolute(self, path):
+        return os.path.join(self.dir, path)
+
+    def test_absolute_pre_existing_path_on_a_changed_line_conflicts(self):
+        path = self.absolute("doc.md")
+        out = self.verify([{"round": 1, "keys": []}], pre_existing=[self.pre(1, 2, path), self.pre(1, 3, path)])
+        self.assertEqual([(c["path"], c["line"]) for c in out["preExistingConflicts"]], [(path, 2)],
+                         "reported with the path as given: the skill matches it with the finding")
+
+    def test_absolute_introduced_path_on_a_changed_line_is_not_reported(self):
+        path = self.absolute("doc.md")
+        out = self.verify([{"round": 1, "keys": []}], introduced=[self.new(1, 2, path), self.new(1, 3, path)])
+        self.assertEqual([(c["path"], c["line"]) for c in out["introducedOnUnchangedLines"]], [(path, 3)])
+
+    def test_absolute_fixed_path_in_the_commit_is_not_reported(self):
+        sha = self.fix_commit({"a.py": "x = 3\n"})
+        rounds = [{"round": 1, "keys": [], "fix": {"committed": True, "sha": sha, "files": [self.absolute("a.py")]},
+                   "fixedFindings": [self.fixed(self.absolute("a.py")), self.fixed(self.absolute("doc.md"), 2)]}]
+        out = self.verify(rounds)
+        self.assertEqual([c["path"] for c in out["fixedOutsideCommit"]], [self.absolute("doc.md")])
+        self.assertEqual(out["notes"], [], "the reported file is the committed one")
+
+    def test_absolute_key_path_is_an_expected_file(self):
+        # A command gate may fail on a file outside the range; fixing it is expected.
+        sha = self.fix_commit({"other.py": "y = 1\n"})
+        rounds = [{"round": 1, "keys": [f"lint|{self.absolute('other.py')}|correctness"],
+                   "fix": {"committed": True, "sha": sha, "files": ["other.py"]}}]
+        self.assertEqual(self.verify(rounds)["unexpectedFiles"], [])
+
+    def test_absolute_path_through_a_link_to_the_worktree(self):
+        with tempfile.TemporaryDirectory() as other:
+            link = os.path.join(other, "wt")
+            os.symlink(self.dir, link)
+            out = self.verify([{"round": 1, "keys": []}], pre_existing=[self.pre(1, 2, os.path.join(link, "doc.md"))])
+        self.assertEqual([c["line"] for c in out["preExistingConflicts"]], [2])
+
+    def test_absolute_path_of_a_changed_link_is_the_link(self):
+        # The change points link.md at another file. Resolved, the path would be doc.md, whose line 1 is unchanged.
+        self.git("checkout", "-q", self.base)
+        os.symlink("a.py", self.absolute("link.md"))
+        base = self.commit("base with a link")
+        os.remove(self.absolute("link.md"))
+        os.symlink("doc.md", self.absolute("link.md"))
+        self.base, self.start = base, self.commit("point the link elsewhere")
+        self.git("diff", f"{base}..HEAD", "--output=.ccreview/diff-r1.patch")
+        out = self.verify([{"round": 1, "keys": []}], pre_existing=[self.pre(1, 1, self.absolute("link.md"))])
+        self.assertEqual([c["line"] for c in out["preExistingConflicts"]], [1])
+
+    def test_path_git_does_not_know_is_noted(self):
+        # An empty diff for a name that is in neither commit is not "unchanged".
+        for path in ("/elsewhere/doc.md", "/elsewhere/a/../doc.md", self.absolute("no/such.md"), "no/such.md"):
+            out = self.verify([{"round": 1, "keys": []}], introduced=[self.new(1, 2, path)], pre_existing=[self.pre(1, 2, path)])
+            self.assertEqual(out["status"], "ok", path)
+            self.assertEqual((out["introducedOnUnchangedLines"], out["preExistingConflicts"]), ([], []), path)
+            self.assertEqual([n for n in out["notes"] if path in n], out["notes"])
+            self.assertEqual(len(out["notes"]), 1, "one note per path")
+
+    def test_reported_file_not_in_the_commit_is_noted_as_it_came(self):
+        sha = self.fix_commit({"a.py": "x = 3\n"})
+        files = [self.absolute("a.py"), self.absolute("doc.md")]
+        out = self.verify([{"round": 1, "keys": [], "fix": {"committed": True, "sha": sha, "files": files}}])
+        self.assertEqual(out["notes"], [f"round 1: {self.absolute('doc.md')} is reported but not in the commit"])
+
+    def test_changed_submodule_is_known(self):
+        # The superproject has the submodule's entry, not its commit object.
+        for n in "12":
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{n * 40},sub")
+            self.git("commit", "-q", "-m", f"submodule at {n}")
+        self.base, self.start = self.git("rev-parse", "HEAD~1").strip(), self.git("rev-parse", "HEAD").strip()
+        self.git("diff", f"{self.base}..HEAD", "--output=.ccreview/diff-r1.patch")
+        out = self.verify([{"round": 1, "keys": []}], pre_existing=[self.pre(1, 1, "sub")])
+        self.assertEqual(([c["path"] for c in out["preExistingConflicts"]], out["notes"]), (["sub"], []))
+
+    def test_deleted_file_is_known(self):
+        self.git("rm", "-q", "a.py")
+        self.start = self.commit("delete a.py")
+        self.git("diff", f"{self.base}..HEAD", "--output=.ccreview/diff-r1.patch")
+        out = self.verify([{"round": 1, "keys": []}], introduced=[self.new(1, 1, "a.py")])
+        self.assertEqual((out["introducedOnUnchangedLines"], out["notes"]), ([], []))
+
     def test_unreported_commit_is_invalid(self):
         sha = self.fix_commit({"a.py": "x = 3\n"})
         self.fix_commit({"b.py": "y = 1\n"}, rnd=2, write_diff=False)

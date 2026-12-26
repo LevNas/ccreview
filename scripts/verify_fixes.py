@@ -12,7 +12,8 @@ Output (JSON on stdout):
     status           "ok" or "mismatch"
     invalid          reasons that invalidate the verdict: an unreported or missing commit, or a diff file
                      that is missing or differs from git (the reviewers read something else)
-    notes            file-list differences; reported to the user, the verdict stands (decision 17)
+    notes            file-list differences, and findings whose path git does not know, which the two line
+                     checks below skip; reported to the user, the verdict stands (decision 17)
     unexpectedFiles  files the fix commits changed that are neither in the range nor in a failing key
     preExistingConflicts  findings a reviewer called pre-existing on a line the change added or changed
                      (decision 33); the verdict stands, the skill asks the user to look at them
@@ -20,8 +21,12 @@ Output (JSON on stdout):
                      nor changed (decision 36); the verdict stands, the skill reports them to the user
     fixedOutsideCommit  findings a fix agent reported as fixed in a file its commit did not change
                      (decision 38); the verdict stands, the skill reports them to the user
+
+Paths in the result are from the repository root, or absolute when the declarations are borrowed (decision
+49). They are compared with git by repo_path() and reported as they came.
 """
 import argparse
+import functools
 import json
 import os
 import re
@@ -73,6 +78,37 @@ def reported_as(path, reported):
     return any(path == r or path.endswith(f"/{r}") for r in reported)
 
 
+@functools.cache
+def toplevel():
+    return git("rev-parse", "--show-toplevel").rstrip("\n")
+
+
+def repo_path(path):
+    """path as git names it, from the repository root; unchanged when it is relative or outside the repository.
+
+    git must not be handed an absolute path: ":(top)" plus an absolute path matches nothing, with exit code 0.
+    """
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return path
+    # As written first: resolving would turn a tracked symbolic link into its target. Then with the folder
+    # resolved, for a worktree reached through a link.
+    written = os.path.normpath(path)
+    resolved = os.path.join(os.path.realpath(os.path.dirname(written)), os.path.basename(written))
+    for root, p in ((toplevel(), written), (os.path.realpath(toplevel()), resolved)):
+        if p.startswith(root + "/"):
+            return p[len(root) + 1:]
+    return path
+
+
+def known(name, *commits):
+    """Whether one of the commits has an entry called name. An empty diff for any other name says nothing.
+
+    rev-parse, not cat-file -e: a submodule's entry is there, its commit object is not.
+    """
+    return any(subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{c}:{name}"],
+                              capture_output=True).returncode == 0 for c in commits)
+
+
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -98,11 +134,12 @@ def changed_lines(base, state, path, around_deletions=False):
     return lines
 
 
-def findings_by_touched(base, start, result, key, around_deletions, want_touched):
+def findings_by_touched(base, start, result, key, around_deletions, want_touched, unknown):
     """The findings in result[key] whose line is (want_touched) or is not a line the change touched.
 
     Each finding is checked against the branch as its round read it: start for round 1, the previous
-    round's fix commit after that. A finding without a line or path is not checked.
+    round's fix commit after that. A finding without a line or path is not checked; nor is one whose path
+    is in neither commit, which is added to unknown.
     """
     fix_sha = {r["round"]: r["fix"].get("sha") for r in result.get("rounds", [])
                if r.get("fix") and r["fix"].get("committed")}
@@ -114,31 +151,34 @@ def findings_by_touched(base, start, result, key, around_deletions, want_touched
         state = resolve(start if rnd == 1 else fix_sha.get(rnd - 1) or "")
         if not state:
             continue  # an unreported fix commit is already an invalid reason
-        if (state, path) not in cache:
-            cache[(state, path)] = changed_lines(base, state, path, around_deletions)
-        if (line in cache[(state, path)]) == want_touched:
+        name = repo_path(path)
+        if (state, name) not in cache:
+            cache[(state, name)] = changed_lines(base, state, name, around_deletions) if known(name, state, base) else None
+        if cache[(state, name)] is None:
+            unknown.add(path)
+        elif (line in cache[(state, name)]) == want_touched:
             hits.append({"round": rnd, "gate": f.get("gate"), "path": path, "line": line,
                          "severity": f.get("severity"), "summary": f.get("summary")})
     return hits
 
 
-def pre_existing_conflicts(base, start, result):
+def pre_existing_conflicts(base, start, result, unknown):
     """Decision 33: a finding on a line the change added or changed cannot be pre-existing.
 
     An unchanged line may still be wrong because of the change (an exposed finding), so it is not
     checked here. A line number that is off by one can only add a conflict.
     """
-    return findings_by_touched(base, start, result, "preExisting", around_deletions=False, want_touched=True)
+    return findings_by_touched(base, start, result, "preExisting", around_deletions=False, want_touched=True, unknown=unknown)
 
 
-def introduced_on_unchanged_lines(base, start, result):
+def introduced_on_unchanged_lines(base, start, result, unknown):
     """Decision 36 (open point I): the other direction. A finding called introduced on a line the change
     neither added nor changed may be an old problem a reviewer mislabelled (e2e D7: one reviewer that
     had not read the diff called four base problems introduced). It may also be an exposed problem
     labelled introduced, or a wrong line number; so it is only reported, and the verdict stands.
     Lines next to a pure deletion count as touched, since a problem a deletion makes shows there.
     """
-    return findings_by_touched(base, start, result, "introduced", around_deletions=True, want_touched=False)
+    return findings_by_touched(base, start, result, "introduced", around_deletions=True, want_touched=False, unknown=unknown)
 
 
 def commit_files(sha):
@@ -162,7 +202,7 @@ def fixed_outside_commit(result, actual):
         files = commit_files(sha)
         out += [{"round": r["round"], "gate": f.get("gate"), "path": f.get("path"), "line": f.get("line"),
                  "summary": f.get("summary")}
-                for f in r.get("fixedFindings") or [] if isinstance(f, dict) and f.get("path") not in files]
+                for f in r.get("fixedFindings") or [] if isinstance(f, dict) and repo_path(f.get("path")) not in files]
     return out
 
 
@@ -189,13 +229,13 @@ def verify(base, start, result, diff_dir=".ccreview"):
         files = sorted(commit_files(sha))
         reported = fix.get("files") or []
         for f in files:
-            if not reported_as(f, reported):
+            if not reported_as(f, map(repo_path, reported)):
                 notes.append(f"round {rnd}: {f} is in the commit but not in the reported files")
         for f in reported:
-            if not any(reported_as(a, [f]) for a in files):
+            if not any(reported_as(a, [repo_path(f)]) for a in files):
                 notes.append(f"round {rnd}: {f} is reported but not in the commit")
         keys = next((r.get("keys", []) for r in result["rounds"] if r["round"] == rnd), [])
-        expected = range_files | {k.split("|")[1] for k in keys}
+        expected = range_files | {repo_path(k.split("|")[1]) for k in keys}
         unexpected += [{"round": rnd, "path": f} for f in files if f not in expected]
 
         # A fix after which the loop stopped was read by no reviewer: its diff file does not matter.
@@ -207,10 +247,15 @@ def verify(base, start, result, diff_dir=".ccreview"):
         if sha not in seen:
             invalid.append(f"commit {sha[:12]} was not reported by any fix agent")
 
+    unknown = set()
+    conflicts = pre_existing_conflicts(base, start, result, unknown)
+    unchanged = introduced_on_unchanged_lines(base, start, result, unknown)
+    notes += [f"findings on {p} were not checked: git has no such file in the reviewed commits" for p in sorted(unknown)]
+
     return {"status": "mismatch" if invalid else "ok", "invalid": invalid, "notes": notes,
             "unexpectedFiles": unexpected,
-            "preExistingConflicts": pre_existing_conflicts(base, start, result),
-            "introducedOnUnchangedLines": introduced_on_unchanged_lines(base, start, result),
+            "preExistingConflicts": conflicts,
+            "introducedOnUnchangedLines": unchanged,
             "fixedOutsideCommit": fixed_outside_commit(result, actual)}
 
 
