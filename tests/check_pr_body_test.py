@@ -124,6 +124,10 @@ class CheckPrBody(unittest.TestCase):
             "indented code": "text\n\n    <!-- x",
             "indented code after a list has ended": "- a\n\ntext\n\n    <!-- x",
             "indented code on a list marker line": "-      <!-- x",
+            "indented code after a thematic break of dashes": "- - -\n\n    <!-- x",
+            "indented code after a thematic break of stars": "* * *\n\n    <!-- x",
+            "fence in a quote, with a deeper quote marker in it": "> ```\n> > ```\n> <!-- x\n> ```",
+            "fence in a quote in a list item": "- > ```\n  > <!-- x\n  > ```",
             "middle of a line": "text <!-- x",
             "middle of a line, after a lone backtick": "a ` b <!-- x",
             "middle of a line, closed after a blank line": "text <!-- a\n\nb -->",
@@ -144,6 +148,8 @@ class CheckPrBody(unittest.TestCase):
             "second paragraph of a list item": "1. step\n\n    <!-- x",
             "list item whose text goes on unindented": "1. one\ntwo\n\n    <!-- x",
             "block quote": "> <!-- x",
+            "quote in a list item": "- > <!-- x",
+            "list item in a quote": "> 1. a\n>\n>    <!-- x",
             "second comment on the line": "<!-- a --> <!-- b",
         }.items():
             with self.subTest(name):
@@ -169,6 +175,8 @@ class CheckPrBody(unittest.TestCase):
     def test_comment_ends_with_its_paragraph(self):
         # one paragraph: a comment, even where the next line is indented like code
         self.assert_sections("## Evidence\n\n[]\n    <!-- a\n    b -->\n\n### Not tested\n\n- b\n", empty=["Evidence"])
+        # a thematic break ends the paragraph, so the indented lines are code
+        self.assert_sections("## Evidence\n\n[]\n* * *\n    <!-- a\n    b -->\n\n### Not tested\n\n- b\n")
         # two list items: two paragraphs, so both parts are text
         self.assert_sections("## Evidence\n\n- [ ] <!-- a\n- [ ] b -->\n\n### Not tested\n\n- b\n")
 
@@ -214,7 +222,8 @@ class CheckPrBody(unittest.TestCase):
             "single backticks": "a " + "` " * 90000,
             "one long backtick run": "`" * 180000 + "x`",
             "quote markers": "> " * 90000,
-            "list markers": "- " * 90000 + "\nx",
+            "list markers": "- " * 90000 + "x\ny",
+            "list markers, then blank lines": "- " * 45000 + "x" + "\n" * 90000,
             "digits": "1" * 180000,
             "backslashes": "a " + "\\" * 180000,
         }.items():

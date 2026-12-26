@@ -8,8 +8,8 @@ GitHub only: --pr reads the body with `gh pr view`. For another host, fetch the 
 
 Each --require is one section, given as heading names separated by "|" (any one of them will do). The rules:
 - Only ATX headings (`#` to `######`) count, at any level. Setext headings (a line underlined with `===` or `---`)
-  are not headings here. Names are compared ignoring case, surrounding spaces, `*`/`_` emphasis around the name and
-  a trailing colon.
+  are not headings here, nor are headings in a quote or on a list marker line. Names are compared ignoring case,
+  surrounding spaces, `*`/`_` emphasis around the name and a trailing colon.
 - HTML comments are removed where GitHub hides them, so a commented-out section is not there:
   - a `<!--` that opens a line (after list and quote markers, too) runs to the next `-->`, or to the end of the body;
   - a `<!--` later in a line is a comment only when a `-->` follows in the same paragraph; otherwise it is text.
@@ -47,9 +47,11 @@ FENCE_OPEN = re.compile(r"^ {0,3}(?:(`{3,})[^`]*$|(~{3,}))")
 FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 LIST_MARKER = re.compile(r"^(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
 CHECKBOX = re.compile(r"^\[[ xX]?\](?:[ \t]+|$)")
-QUOTE_MARKERS = re.compile(r"^(?: {0,3}> ?)+")
+QUOTE_MARKER = re.compile(r" {0,3}> ?")
 # a list marker with the spaces that belong to it: one to four before text, else one (then indented code, or nothing)
 ITEM_MARKER = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?=[^ ])| |$)")
+THEMATIC_BREAK = re.compile(r"^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
+MAX_DEPTH = 100  # quotes and list items inside each other; deeper markers are read as text, so time stays bounded
 COMMENT_OPEN = re.compile(r"^ {0,3}<!--")
 INLINE = re.compile(r"\\.|`+|<!--")
 BACKTICKS = re.compile(r"`+")
@@ -94,15 +96,35 @@ def cut_inline_comments(text):
         i = end
 
 
+def continued(line, containers):
+    """Walk the open quotes and list items from the outside in. Returns (how many the line goes on, where it is then)."""
+    pos = 0
+    for n, width in enumerate(containers):
+        if width is None:
+            q = QUOTE_MARKER.match(line, pos)
+            if not q:
+                return n, pos
+            pos = q.end()
+        elif line.startswith(" " * width, pos):
+            pos += width
+        elif line[pos:].strip():
+            return n, pos
+    return len(containers), pos
+
+
+def starts_block(text):
+    return any(r.match(text) for r in (QUOTE_MARKER, ITEM_MARKER, THEMATIC_BREAK, FENCE_OPEN, COMMENT_OPEN, HEADING))
+
+
 def read_lines(body):
     """Yield (line, paragraph) with the comments that open a line cut out.
 
     paragraph is a number shared by the lines of one paragraph (a heading has its own), or None for a line whose
     text is to be taken as it is: code, and what is left of a line of raw HTML.
     """
-    items = []       # the column where the content of each open list item starts
-    fence = None     # (marker, number of open list items) of the open fence
-    quoted = in_comment = in_paragraph = False
+    containers = []  # the open quotes (None) and list items (the width of the marker, which its content is indented by)
+    fence = None     # (marker, number of open containers) of the open fence
+    in_comment = in_paragraph = False
     paragraph = 0
     for line in body.expandtabs(4).splitlines():
         if in_comment:
@@ -110,49 +132,36 @@ def read_lines(body):
             yield rest, None
             continue
 
-        text = line
-        if not fence or quoted:  # inside a fence outside any quote, a ">" is code
-            q = QUOTE_MARKERS.match(line)
-            if bool(q) != quoted:
-                quoted = bool(q)
-                items, fence, in_paragraph = [], None, False
-            if q:
-                text = line[q.end():]
-        if text.strip():
-            words = text.lstrip(" ")
-            indent = len(text) - len(words)
-            if in_paragraph and items and indent < items[-1] and not any(
-                    r.match(words) for r in (ITEM_MARKER, FENCE_OPEN, COMMENT_OPEN, HEADING)):
-                yield line, paragraph  # the item's paragraph goes on, although the line is not indented
-                continue
-            while items and indent < items[-1]:
-                items.pop()
-
-        if fence and len(items) == fence[1]:
-            c = FENCE_CLOSE.match(text[items[-1] if items else 0:])
+        depth, pos = continued(line, containers)
+        text = line[pos:]
+        if fence and depth == fence[1]:
+            c = FENCE_CLOSE.match(text)
             if c and c.group(1)[0] == fence[0][0] and len(c.group(1)) >= len(fence[0]):
                 fence = None
             yield line, None
             continue
         fence = None
 
-        if not text.strip():
-            in_paragraph = False
-            yield line, None
+        if in_paragraph and depth < len(containers) and text.strip() and not starts_block(text):
+            yield line, paragraph  # the paragraph goes on, although the line lacks its marker or indentation
             continue
+        del containers[depth:]
 
-        start = items[-1] if items else 0
-        m = ITEM_MARKER.match(text, start)
-        while m:
-            start = m.end()
-            items.append(start)
+        while len(containers) < MAX_DEPTH and not THEMATIC_BREAK.match(text):
+            q = QUOTE_MARKER.match(text)
+            m = q or ITEM_MARKER.match(text)
+            if not m:
+                break
+            containers.append(None if q else m.end())
+            text = text[m.end():]
             in_paragraph = False
-            m = ITEM_MARKER.match(text, start)
-        text = text[start:]
 
         f = FENCE_OPEN.match(text)
         if f:
-            fence = (f.group(1) or f.group(2), len(items))
+            fence = (f.group(1) or f.group(2), len(containers))
+            in_paragraph = False
+            yield line, None
+        elif not text.strip() or THEMATIC_BREAK.match(text):
             in_paragraph = False
             yield line, None
         elif text.startswith("    ") and not in_paragraph:  # indented code
@@ -162,7 +171,7 @@ def read_lines(body):
             in_paragraph = False
             yield rest, None
         else:
-            heading = HEADING.match(line)
+            heading = HEADING.match(text)
             if heading or not in_paragraph:
                 paragraph += 1
             in_paragraph = not heading

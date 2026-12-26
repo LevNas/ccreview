@@ -43,7 +43,7 @@ A gate of `kind: pr-body` checks the PR body instead of the diff (decision 45):
 
 - Each section must be there and have text of its own; whether the text is true is not checked.
 - Only ATX headings (`#` to `######`) count. A child section's text does not count for its parent. One filled heading is enough when a name appears twice.
-- HTML comments are removed first, so a commented-out template section is missing. Headings inside code fences do not count. Bare list markers and lone `<placeholders>` are empty; an image tag or a link is text.
+- HTML comments are removed where GitHub hides them, so a commented-out template section is missing. `<!--` in code, or left open in the middle of a line, is text. Headings inside code fences do not count. Bare list markers and lone `<placeholders>` are empty; an image tag or a link is text.
 - GitHub PRs only. It is not run for a GitLab MR or a branch with no PR, and `paths` is not read.
 
 When a PR is judged `untrusted`, both files are read from the base branch instead of the working tree, so the PR cannot weaken the gates by rewriting them. If they are missing on the base, the run stops.
