@@ -103,6 +103,95 @@ class CheckPrBody(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("Not tested|試していない範囲", out["missing"])
 
+    # Below, what counts as a comment. The expected values come from rendering these bodies with GitHub's Markdown API
+    # or, for a few, with cmark-gfm (GitHub's converter, which agreed with the API on every body tried on both).
+    TAIL = "\n\n## Evidence\n\n- ran it\n\n### Not tested\n\n- other OS\n"
+
+    def assert_sections(self, body, missing=(), empty=()):
+        code, out, err = self.run_body(body, "--require", "Evidence", "--require", "Not tested")
+        self.assertEqual((out["missing"], out["empty"]), (list(missing), list(empty)), err)
+        self.assertEqual(code, 1 if missing or empty else 0)
+
+    def test_comment_opener_that_is_only_text_hides_nothing(self):
+        for name, head in {
+            "inline code": "a `<!-- x` b",
+            "inline code, double backticks": "a ``x ` <!-- y`` b",
+            "inline code over a line break": "a `x\ny <!-- z` b",
+            "inline code of three backticks at a line start": "```<!-- x``` b",
+            "backtick fence": "```html\n<!-- x\n```",
+            "tilde fence": "~~~\n<!-- x\n~~~",
+            "fence in a list item": "1. step\n\n    ```html\n    <!-- x\n    ```",
+            "indented code": "text\n\n    <!-- x",
+            "indented code after a list has ended": "- a\n\ntext\n\n    <!-- x",
+            "indented code on a list marker line": "-      <!-- x",
+            "indented code after a thematic break of dashes": "- - -\n\n    <!-- x",
+            "indented code after a thematic break of stars": "* * *\n\n    <!-- x",
+            "fence in a quote, with a deeper quote marker in it": "> ```\n> > ```\n> <!-- x\n> ```",
+            "fence in a quote in a list item": "- > ```\n  > <!-- x\n  > ```",
+            "middle of a line": "text <!-- x",
+            "middle of a line, after a lone backtick": "a ` b <!-- x",
+            "middle of a line, closed after a blank line": "text <!-- a\n\nb -->",
+            "backslash": "text \\<!-- x",
+        }.items():
+            with self.subTest(name):
+                self.assert_sections(head + self.TAIL)
+        with self.subTest("opener and closer in two code spans"):
+            self.assert_sections("a `<!--` b" + self.TAIL + "\nc `-->` d\n")
+
+    def test_comment_that_opens_a_line_hides_up_to_its_end(self):
+        both = ["Evidence", "Not tested"]
+        for name, head in {
+            "after a blank line": "text\n\n<!-- x",
+            "right after text": "text\n<!-- x",
+            "inside what looks like a code span": "a `x\n<!-- y` b",
+            "list item": "- <!-- x",
+            "second paragraph of a list item": "1. step\n\n    <!-- x",
+            "list item whose text goes on unindented": "1. one\ntwo\n\n    <!-- x",
+            "block quote": "> <!-- x",
+            "quote in a list item": "- > <!-- x",
+            "list item in a quote": "> 1. a\n>\n>    <!-- x",
+            "second comment on the line": "<!-- a --> <!-- b",
+        }.items():
+            with self.subTest(name):
+                self.assert_sections(head + self.TAIL, missing=both)
+        for name, head in {
+            "a fence inside it does not open": "<!--\n```\n-->",
+            "a backtick inside it does not pair": "<!-- ` -->\n\na ` b",
+            "a closer in backticks still closes it": "text\n\n<!-- `-->` x",
+        }.items():
+            with self.subTest(name):
+                self.assert_sections(head + self.TAIL)
+
+    def test_comment_inside_a_section_is_not_its_text(self):
+        self.assert_sections("## Evidence\n\n- [x] <!-- fill in -->\n\n### Not tested\n\n- <!-- fill\n  in -->\n",
+                             empty=["Evidence", "Not tested"])
+        self.assert_sections("## Evidence\n\n[] <!-- a\nb -->\n\n### Not tested\n\n<!-- a\n--> none\n",
+                             empty=["Evidence"])
+
+    def test_comment_shown_as_code_is_text(self):
+        self.assert_sections("## Evidence\n\n`<!-- x -->`\n\n### Not tested\n\n    <!-- a\n    b -->\n")
+        self.assert_sections("## Evidence\n\n\\<!-- x -->\n\n### Not tested\n\n- b\n")
+
+    def test_comment_ends_with_its_paragraph(self):
+        # one paragraph: a comment, even where the next line is indented like code
+        self.assert_sections("## Evidence\n\n[]\n    <!-- a\n    b -->\n\n### Not tested\n\n- b\n", empty=["Evidence"])
+        # a thematic break ends the paragraph, so the indented lines are code
+        self.assert_sections("## Evidence\n\n[]\n* * *\n    <!-- a\n    b -->\n\n### Not tested\n\n- b\n")
+        # two list items: two paragraphs, so both parts are text
+        self.assert_sections("## Evidence\n\n- [ ] <!-- a\n- [ ] b -->\n\n### Not tested\n\n- b\n")
+
+    def test_comment_in_a_heading_is_not_part_of_its_name(self):
+        self.assert_sections("## Evidence <!-- required -->\n\n- a\n\n### Not tested\n\n- b\n")
+
+    def test_fence_that_starts_on_a_list_marker_line(self):
+        self.assert_sections("- ```html\n  x\n  ```" + self.TAIL)
+        self.assert_sections("- ```html\n  <!-- x\n  ```" + self.TAIL)
+        # a heading inside it is code
+        self.assert_sections("- ```\n  ## Evidence\n  x\n  ```\n\n## Not tested\n\n- b\n", missing=["Evidence"])
+        # never closed: it ends with its list item or quote
+        self.assert_sections("- ```\n  x" + self.TAIL)
+        self.assert_sections("> ```\n> x" + self.TAIL)
+
     def test_heading_name_forms(self):
         body = "## **Evidence**\n\n- ran it\n\n## _Not tested_:\n\n- other OS\n"
         code, out, _ = self.run_body(body, *REQ)
@@ -126,11 +215,23 @@ class CheckPrBody(unittest.TestCase):
 
     def test_crafted_lines_finish_quickly(self):
         import time
-        body = "# " + " \t" * 30000 + "x\n" + "<!--" * 20000 + "\n"
-        start = time.monotonic()
-        code, _, _ = self.run_body(body, *REQ)
-        self.assertLess(time.monotonic() - start, 5)
-        self.assertEqual(code, 1)
+        for name, body in {
+            "spaces, then openers": "# " + " \t" * 30000 + "x\n" + "<!--" * 20000 + "\n",
+            "openers in a line": "a " + "<!--" * 45000,
+            "backtick runs of every length": "a " + " ".join("`" * n for n in range(1, 600)),
+            "single backticks": "a " + "` " * 90000,
+            "one long backtick run": "`" * 180000 + "x`",
+            "quote markers": "> " * 90000,
+            "list markers": "- " * 90000 + "x\ny",
+            "list markers, then blank lines": "- " * 45000 + "x" + "\n" * 90000,
+            "digits": "1" * 180000,
+            "backslashes": "a " + "\\" * 180000,
+        }.items():
+            with self.subTest(name):
+                start = time.monotonic()
+                code, _, _ = self.run_body(body, *REQ)
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertEqual(code, 1)
 
     def test_body_over_limit(self):
         code, out, err = self.run_body("## Evidence\n\n" + "x" * 200_001, *REQ)

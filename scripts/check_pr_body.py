@@ -8,12 +8,17 @@ GitHub only: --pr reads the body with `gh pr view`. For another host, fetch the 
 
 Each --require is one section, given as heading names separated by "|" (any one of them will do). The rules:
 - Only ATX headings (`#` to `######`) count, at any level. Setext headings (a line underlined with `===` or `---`)
-  are not headings here. Names are compared ignoring case, surrounding spaces, `*`/`_` emphasis around the name and
-  a trailing colon.
-- HTML comments are removed from the whole body first; an unclosed `<!--` runs to the end of the body. So a
-  commented-out section is not there.
-- Lines inside fenced code blocks are not headings (a fence closes on a line of the same marker, at least as long,
-  with nothing after it).
+  are not headings here, nor are headings in a quote or on a list marker line. Names are compared ignoring case,
+  surrounding spaces, `*`/`_` emphasis around the name and a trailing colon.
+- HTML comments are removed where GitHub hides them, so a commented-out section is not there:
+  - a `<!--` that opens a line (after list and quote markers, too) runs to the next `-->`, or to the end of the body;
+  - a `<!--` later in a line is a comment only when a `-->` follows in the same paragraph; otherwise it is text.
+  In code (a fenced or indented block, a code span) `<!--` is always text.
+- Lines inside code blocks are not headings. A fence closes on a line of the same marker, at least as long, with
+  nothing after it, or where the list item or quote it started in ends.
+- Not followed: raw HTML blocks. Lines right after a tag such as `<details>`, with no blank line between, are read
+  as Markdown here, while GitHub reads them as HTML. Nor is a comment that opens in a list item or quote and has its
+  `-->` after that item or quote has ended: it closes here, while GitHub hides what follows.
 - A section's own text is the lines up to the next heading of any level, so a child section's text does not count
   for its parent. It is empty unless some line, after its list marker and checkbox, has a letter or digit and is not
   a lone template placeholder (`<...>` with no `=` and no `://`). An image tag or an autolink counts as text; a lone
@@ -38,26 +43,139 @@ import unicodedata
 
 MAX_BODY = 200_000  # characters; GitHub caps a PR body at 65,536
 HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
-FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+FENCE_OPEN = re.compile(r"^ {0,3}(?:(`{3,})[^`]*$|(~{3,}))")
 FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 LIST_MARKER = re.compile(r"^(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
 CHECKBOX = re.compile(r"^\[[ xX]?\](?:[ \t]+|$)")
+QUOTE_MARKER = re.compile(r" {0,3}> ?")
+# a list marker with the spaces that belong to it: one to four before text, else one (then indented code, or nothing)
+ITEM_MARKER = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?=[^ ])| |$)")
+THEMATIC_BREAK = re.compile(r"^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
+MAX_DEPTH = 100  # quotes and list items inside each other; deeper markers are read as text, so time stays bounded
+COMMENT_OPEN = re.compile(r"^ {0,3}<!--")
+INLINE = re.compile(r"\\.|`+|<!--")
+BACKTICKS = re.compile(r"`+")
 PLACEHOLDER = re.compile(r"^<[^<>=]+>$")
 
 
-def strip_comments(body):
-    """Remove <!-- ... --> everywhere; an unclosed <!-- runs to the end. Linear time."""
+def cut_comments(line, inside):
+    """Cut comments out of a line of raw HTML. Returns (the rest, whether a comment is still open at its end)."""
     out, i = [], 0
     while True:
-        start = body.find("<!--", i)
-        if start < 0:
-            out.append(body[i:])
+        k = line.find("-->" if inside else "<!--", i)
+        if k < 0:
+            return "".join(out) + ("" if inside else line[i:]), inside
+        if not inside:
+            out.append(line[i:k])
+        i = k + (3 if inside else 4)
+        inside = not inside
+
+
+def cut_inline_comments(text):
+    """Cut closed comments out of one paragraph. Code spans, a backslash escape and an unclosed <!-- stay as text."""
+    out, i = [], 0
+    no_closer = False  # no "-->" in the rest of the text: not searched for again, so time stays bounded
+    while True:
+        m = INLINE.search(text, i)
+        if not m:
+            out.append(text[i:])
             return "".join(out)
-        out.append(body[i:start])
-        end = body.find("-->", start + 4)
-        if end < 0:
-            return "".join(out)
-        i = end + 3
+        opener, end = m.group(), m.end()
+        out.append(text[i:m.start()])
+        if opener == "<!--" and not no_closer:
+            k = text.find("-->", end)
+            if k >= 0:
+                i = k + 3
+                continue
+            no_closer = True
+        elif opener[0] == "`":
+            closer = next((c for c in BACKTICKS.finditer(text, end) if c.group() == opener), None)
+            if closer:
+                end = closer.end()
+        out.append(text[m.start():end])
+        i = end
+
+
+def continued(line, containers):
+    """Walk the open quotes and list items from the outside in. Returns (how many the line goes on, where it is then)."""
+    pos = 0
+    for n, width in enumerate(containers):
+        if width is None:
+            q = QUOTE_MARKER.match(line, pos)
+            if not q:
+                return n, pos
+            pos = q.end()
+        elif line.startswith(" " * width, pos):
+            pos += width
+        elif line[pos:].strip():
+            return n, pos
+    return len(containers), pos
+
+
+def starts_block(text):
+    return any(r.match(text) for r in (QUOTE_MARKER, ITEM_MARKER, THEMATIC_BREAK, FENCE_OPEN, COMMENT_OPEN, HEADING))
+
+
+def read_lines(body):
+    """Yield (line, paragraph) with the comments that open a line cut out.
+
+    paragraph is a number shared by the lines of one paragraph (a heading has its own), or None for a line whose
+    text is to be taken as it is: code, and what is left of a line of raw HTML.
+    """
+    containers = []  # the open quotes (None) and list items (the width of the marker, which its content is indented by)
+    fence = None     # (marker, number of open containers) of the open fence
+    in_comment = in_paragraph = False
+    paragraph = 0
+    for line in body.expandtabs(4).splitlines():
+        if in_comment:
+            rest, in_comment = cut_comments(line, True)
+            yield rest, None
+            continue
+
+        depth, pos = continued(line, containers)
+        text = line[pos:]
+        if fence and depth == fence[1]:
+            c = FENCE_CLOSE.match(text)
+            if c and c.group(1)[0] == fence[0][0] and len(c.group(1)) >= len(fence[0]):
+                fence = None
+            yield line, None
+            continue
+        fence = None
+
+        if in_paragraph and depth < len(containers) and text.strip() and not starts_block(text):
+            yield line, paragraph  # the paragraph goes on, although the line lacks its marker or indentation
+            continue
+        del containers[depth:]
+
+        while len(containers) < MAX_DEPTH and not THEMATIC_BREAK.match(text):
+            q = QUOTE_MARKER.match(text)
+            m = q or ITEM_MARKER.match(text)
+            if not m:
+                break
+            containers.append(None if q else m.end())
+            text = text[m.end():]
+            in_paragraph = False
+
+        f = FENCE_OPEN.match(text)
+        if f:
+            fence = (f.group(1) or f.group(2), len(containers))
+            in_paragraph = False
+            yield line, None
+        elif not text.strip() or THEMATIC_BREAK.match(text):
+            in_paragraph = False
+            yield line, None
+        elif text.startswith("    ") and not in_paragraph:  # indented code
+            yield line, None
+        elif COMMENT_OPEN.match(text):
+            rest, in_comment = cut_comments(text, False)
+            in_paragraph = False
+            yield rest, None
+        else:
+            heading = HEADING.match(text)
+            if heading or not in_paragraph:
+                paragraph += 1
+            in_paragraph = not heading
+            yield line, paragraph
 
 
 def heading_text(raw):
@@ -77,31 +195,28 @@ def norm(name):
 
 
 def sections(body):
-    """Return [(heading, own_text)] for each ATX heading outside fenced code blocks."""
+    """Return [(heading, own_text_lines)] for each ATX heading outside code and comments."""
     out = []
-    fence = None
-    current = None
-    for line in body.splitlines():
-        if fence:
-            c = FENCE_CLOSE.match(line)
-            if c and c.group(1)[0] == fence[0] and len(c.group(1)) >= len(fence):
-                fence = None
-            if current is not None:
-                current[1].append(line)
-            continue
-        f = FENCE_OPEN.match(line)
-        if f:
-            fence = f.group(1)
-            if current is not None:
-                current[1].append(line)
-            continue
-        h = HEADING.match(line)
+    paragraph, held = None, []  # the lines of the paragraph being read, held until it ends
+
+    def flush():
+        if held and out:
+            out[-1][1].extend(cut_inline_comments("\n".join(held)).split("\n"))
+        held.clear()
+
+    for line, number in read_lines(body):
+        if number is None or number != paragraph:
+            flush()
+        paragraph = number
+        h = HEADING.match(line) if number is not None else None
         if h:
-            current = (heading_text(h.group(2)), [])
-            out.append(current)
-        elif current is not None:
-            current[1].append(line)
-    return [(name, lines) for name, lines in out]
+            out.append((heading_text(cut_inline_comments(h.group(2) or "")), []))
+        elif number is not None:
+            held.append(line)
+        elif out:
+            out[-1][1].append(line)
+    flush()
+    return out
 
 
 def visible(line):
@@ -120,7 +235,7 @@ def has_text(lines):
 
 
 def check(body, requires):
-    found = sections(strip_comments(body or ""))
+    found = sections(body or "")
     missing, empty = [], []
     for req in requires:
         names = {norm(n) for n in req.split("|") if n.strip()}
