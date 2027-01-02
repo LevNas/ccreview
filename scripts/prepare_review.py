@@ -20,7 +20,8 @@ What it does, in order. Every git and gate command runs with the worktree as its
    `## ` heading to the next one or to the end of the file.
 3. The diff: `mkdir <worktree>/.ccreview` (never -p) and `git diff <range> --output=.../diff-r1.patch`.
 4. The gates: a gate with `paths` is kept only when a changed file matches one of its globs (fnmatch: `*` also
-   matches `/`). `{files}` in a command gate's `run` becomes the matching files. Command gates run here when
+   matches `/`). `{files}` in a command gate's `run` becomes the matching files the change did not delete; when
+   it deleted them all, a gate that uses `{files}` is skipped. Command gates run here when
    trusted and the declarations are not borrowed; pr-body gates run here for a GitHub PR (decision 45) and are
    never passed to the workflow.
 5. The allowlist (trusted only): write_allowlist.py, whose `deferred` goes to args.deferredGates.
@@ -303,8 +304,14 @@ def declarations(a, wt, base, trust):
     return line, read_gates_yaml(read(GATES_PATH)), read_review(read(REVIEW_PATH))
 
 
-def select_gates(decl, sections, files, wt, borrowed, say):
-    """Step 2's gates: (gates for the workflow, command gates to run, pr-body gates)."""
+def changed_files(wt, rng, *options):
+    out = git(wt, "-c", "core.quotepath=off", "diff", "--name-only", "-z", *options, rng)
+    return [f for f in out.split("\0") if f]
+
+
+def select_gates(decl, sections, files, deleted, wt, borrowed, say):
+    """Step 2's gates: (gates for the workflow, command gates to run, pr-body gates). `deleted`: those of
+    `files` the change deletes. They decide which gates run, but a command cannot be given them."""
     gates, commands, bodies = [], [], []
     for g in decl["gates"]:
         if g["kind"] == "pr-body":  # paths is not read for these (decision 45)
@@ -320,6 +327,7 @@ def select_gates(decl, sections, files, wt, borrowed, say):
             say(f"skipped: {g['id']} (declarations are borrowed; their commands are not in this repository)")
             continue
         gate = dict(g)
+        note = ""
         if g["kind"] == "perspective":
             ref = g.get("ref")
             if ref not in sections or not sections[ref]:
@@ -329,10 +337,18 @@ def select_gates(decl, sections, files, wt, borrowed, say):
         if g["kind"] == "command":
             if not isinstance(g.get("run"), str) or not g["run"].strip():
                 raise Stop(f"gate {g['id']}: a command gate needs `run`")
+            given = [f for f in matched if f not in deleted]
+            gone = len(matched) - len(given)
+            takes_files = "{files}" in g["run"]
+            if takes_files and gone:
+                if not given:  # with no file named, many linters check the whole directory
+                    say(f"skipped: {g['id']} (every matching file was deleted; none is left for {{files}})")
+                    continue
+                note = f", {gone} of them deleted and not given to it"
             gate["template"] = g["run"]
-            gate["run"] = g["run"].replace("{files}", " ".join(shlex.quote(f) for f in matched))
-            commands.append((gate, len(matched) if "{files}" in g["run"] else None))
-        say(f"kept: {g['id']} ({g['kind']}, {plural(len(matched), 'matching file')})")
+            gate["run"] = g["run"].replace("{files}", " ".join(shlex.quote(f) for f in given))
+            commands.append((gate, len(given) if takes_files else None))
+        say(f"kept: {g['id']} ({g['kind']}, {plural(len(matched), 'matching file')}{note})")
         gates.append(gate)
     return gates, commands, bodies
 
@@ -417,13 +433,14 @@ def main(argv=None):
                            "git worktree remove")
 
         base, rng, trust, pr = target(a, wt, say)
-        files = [f for f in git(wt, "-c", "core.quotepath=off", "diff", "--name-only", "-z", rng).split("\0") if f]
+        files = changed_files(wt, rng)
         if any(f == ".ccreview" or f.startswith(".ccreview/") for f in files):
             raise Stop("the change contains .ccreview; a link there would make git diff --output write elsewhere")
         source, decl, sections = declarations(a, wt, base, trust)
         review = shared_sections(sections)
         borrowed = bool(a.declarations_from)
-        gates, commands, bodies = select_gates(decl, sections, files, wt, borrowed, say)
+        deleted = set(changed_files(wt, rng, "--diff-filter=D"))
+        gates, commands, bodies = select_gates(decl, sections, files, deleted, wt, borrowed, say)
         if a.spec:
             g = spec_gate(a.spec, files, wt, say)
             if g:
