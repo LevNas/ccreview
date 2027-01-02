@@ -89,6 +89,46 @@ print(f"checked {n} file(s)")
 sys.exit(0 if n else 1)
 """
 
+# Fails on a path that does not exist, as a linter does.
+STRICT = """import os, sys
+missing = [p for p in sys.argv[1:] if not os.path.isfile(p)]
+print(f"given {sys.argv[1:]}, missing {missing}")
+sys.exit(1 if missing else 0)
+"""
+
+STRICT_GATES = """
+  - id: strict
+    kind: command
+    run: "python3 scripts/strict.py {files}"
+    pass: exit0
+    blocking: true
+    autofix: agent
+    paths: ["docs/**"]
+
+  - id: strict-all
+    kind: command
+    run: "python3 scripts/strict.py {files}"
+    pass: exit0
+    blocking: true
+    autofix: agent
+
+  - id: whole
+    kind: command
+    run: "python3 scripts/strict.py"
+    pass: exit0
+    blocking: true
+    autofix: agent
+    paths: ["docs/**"]
+
+  - id: docs-review
+    kind: perspective
+    ref: "Correctness"
+    pass: no-blocking
+    blocking: true
+    autofix: agent
+    paths: ["docs/**"]
+"""
+
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
@@ -210,6 +250,91 @@ class PrepareReview(unittest.TestCase):
         code, out, err, a = self.run_script("--pr", "7")
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.gate(a, "notes-scope")["sectionText"], "Notes body text.")
+
+    # --- files the change deletes (issue #13) ----------------------------------------------------
+
+    def start_from_a_base_with_strict_gates(self):
+        """The base gets STRICT_GATES and docs/old.md, and the feature branch starts again from it."""
+        self.write(self.seed, ".claude/review-gates.yaml", GATES + STRICT_GATES)
+        self.write(self.seed, "scripts/strict.py", STRICT)
+        self.write(self.seed, "docs/old.md", "old text\n" * 5)
+        self.git(self.seed, "add", "-A")
+        self.git(self.seed, "commit", "-q", "-m", "strict gates")
+        self.git(self.seed, "push", "-q", "origin", "HEAD:main")
+        self.git(self.wt, "fetch", "-q")
+        self.git(self.wt, "checkout", "-q", "-B", "feature", "origin/main")
+
+    def run_changed(self):
+        self.commit("change")
+        self.pr()
+        code, out, err, a = self.run_script("--pr", "7")
+        self.assertEqual(code, 0, out + err)
+        return out, a, {r["id"]: r for r in a["commandResults"]}
+
+    def test_a_deleted_file_is_not_given_to_a_command_gate(self):
+        self.start_from_a_base_with_strict_gates()
+        self.write(self.wt, "docs/a.md", "a changed\n")
+        self.git(self.wt, "rm", "-q", "docs/old.md")
+        out, a, results = self.run_changed()
+        for gid in ("strict", "strict-all"):
+            self.assertEqual(self.gate(a, gid)["run"], "python3 scripts/strict.py docs/a.md")
+            self.assertEqual(results[gid]["exitCode"], 0, results[gid])
+            self.assertIn(f"kept: {gid} (command, 2 matching files, 1 of them deleted and not given to it)", out)
+            self.assertIn(f"command: {gid} exit 0 (1 file)", out)
+        # The reviewers still see the deletion.
+        self.assertEqual(a["changedFiles"], ["docs/a.md", "docs/old.md"])
+        with open(os.path.join(self.wt, ".ccreview", "diff-r1.patch"), encoding="utf-8") as f:
+            self.assertIn("deleted file mode", f.read())
+
+    def test_when_every_matching_file_was_deleted(self):
+        self.start_from_a_base_with_strict_gates()
+        self.git(self.wt, "rm", "-q", "docs/old.md")
+        out, a, results = self.run_changed()
+        for gid in ("strict", "strict-all"):  # run with no file, a linter may check the whole directory
+            self.assertIsNone(self.gate(a, gid))
+            self.assertNotIn(gid, results)
+            self.assertIn(f"skipped: {gid} (every matching file was deleted; none is left for {{files}})", out)
+        # A command without {files}, such as a test run, can fail because of the deletion.
+        self.assertEqual(results["whole"]["exitCode"], 0)
+        self.assertIn("kept: whole (command, 1 matching file)", out)
+        self.assertIn("kept: docs-review (perspective, 1 matching file)", out)
+        self.assertIsNotNone(self.gate(a, "docs-review"))
+
+    def test_a_gate_whose_own_matches_were_all_deleted_is_skipped_alone(self):
+        self.start_from_a_base_with_strict_gates()
+        self.git(self.wt, "rm", "-q", "docs/old.md")
+        self.write(self.wt, "notes/b.md", "b\n")
+        out, a, results = self.run_changed()
+        self.assertIsNone(self.gate(a, "strict"))
+        self.assertEqual(self.gate(a, "strict-all")["run"], "python3 scripts/strict.py notes/b.md")
+        self.assertEqual(results["strict-all"]["exitCode"], 0)
+
+    def test_a_renamed_file_is_given_by_its_new_name(self):
+        self.start_from_a_base_with_strict_gates()
+        self.git(self.wt, "mv", "docs/old.md", "docs/new.md")
+        for renames in ("true", "false"):  # without detection git lists the old name as deleted
+            with self.subTest(renames=renames):
+                self.git(self.wt, "config", "diff.renames", renames)
+                shutil.rmtree(os.path.join(self.wt, ".ccreview"), ignore_errors=True)
+                if renames == "true":
+                    self.commit("rename")
+                    self.pr()
+                code, out, err, a = self.run_script("--pr", "7")
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(self.gate(a, "strict")["run"], "python3 scripts/strict.py docs/new.md")
+
+    def test_deleted_files_with_odd_names(self):
+        self.start_from_a_base_with_strict_gates()
+        self.write(self.wt, "docs/古い 名前.md", "x\n")
+        self.write(self.wt, "docs/消す 名前.md", "y\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "odd names on the base")
+        self.git(self.wt, "push", "-q", "origin", "HEAD:main")
+        self.write(self.wt, "docs/古い 名前.md", "x changed\n")
+        self.git(self.wt, "rm", "-q", "docs/消す 名前.md")
+        out, a, results = self.run_changed()
+        self.assertEqual(self.gate(a, "strict")["run"], "python3 scripts/strict.py 'docs/古い 名前.md'")
+        self.assertEqual(results["strict"]["exitCode"], 0, results["strict"])
 
     # --- the rest of steps 1 to 3 ----------------------------------------------------------------
 
